@@ -57,7 +57,7 @@ flowchart LR
 ### Key Features
 
 - **Per-`(project, context)` isolation:** Keys shared servers by `sha256(context, project_root)` so different repos and different client contexts (`antigravity`, `codex`, etc.) never collide.
-- **Safe private-stdio fallback:** Automatically falls back to a private stdio Serena process when launched outside a `.git` / `.serena/project.yml` boundary, when `$HOME` would be indexed, or when `SERENA_SHARED=0`.
+- **Safe private-stdio fallback:** Automatically falls back to a private stdio Serena process when launched outside a `.git` / `.serena/project.yml` boundary, or when `SERENA_SHARED=0`. If the resolved project root is `$HOME`, including an explicit `--project "$HOME"`, `serena-shared` exits 1 and does not start Serena.
 - **Pre-initialization protocol compatibility:** Clients like Antigravity send pre-session probes (`server/discover`) and early notifications (`notifications/roots/list_changed`) before `initialize` completes. `proxy.py` replies locally with JSON-RPC `-32601` and drops pre-session notifications instead of letting streamable-HTTP fail with `HTTP 400`.
 - **Clean lifecycle & zero leaks:**
   - Sends `DELETE /mcp` on proxy exit so server-side MCP sessions don't linger.
@@ -69,7 +69,7 @@ flowchart LR
 
 ## Requirements
 
-- Linux or macOS with `bash`, `flock`, and `realpath`
+- Linux or macOS with `bash`, `realpath`, and Serena's Python (`mcp`, `httpx`, `anyio`)
 - `serena-agent` installed (e.g. `uv tool install serena-agent`) — `serena-shared` reuses `serena-agent`'s own Python environment (`mcp`, `httpx`, `anyio`), requiring **zero additional Python packages**
 
 ---
@@ -176,13 +176,12 @@ tail -f ~/.serena/shared/reaper.log # Idle reaper activity
 ## Development & Testing
 
 ```bash
-# Syntax checks
 bash -n bin/serena-shared install.sh
-~/.local/share/uv/tools/serena-agent/bin/python -m py_compile lib/proxy.py lib/reaper.py
-
-# Unit tests
-~/.local/share/uv/tools/serena-agent/bin/python -m unittest discover -s tests -v
+python3 -m compileall -q lib tests
+python3 -m unittest discover -s tests -v
 ```
+
+The proxy tests import `mcp`, `httpx`, and `anyio`, which ship with `serena-agent`. If `python3` cannot import them, run the same unittest command with `serena-agent`'s Python or a virtualenv that has `mcp==1.28.1`.
 
 ---
 

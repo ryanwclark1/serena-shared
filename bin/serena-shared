@@ -41,6 +41,8 @@ READY_TIMEOUT=${SERENA_SHARED_READY_TIMEOUT:-240}
 
 context=desktop-app
 project=${SERENA_PROJECT:-}
+LOCK_HOLDER_PID=""
+LOCK_HOLDER_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -111,50 +113,118 @@ if [[ ! -d "$project" ]]; then
 fi
 project=$(realpath "$project")
 
-# ~/.serena/project.yml would make $HOME a Serena project. Refuse it even if
-# a caller passes --project explicitly.
-if [[ "$project" == "$HOME" ]]; then
+# A marker on the home directory would make $HOME the project. Private stdio
+# uses --project-from-cwd and would select $HOME again, so refuse instead.
+home_real=$(realpath "$HOME")
+if [[ "$project" == "$home_real" ]]; then
   echo "serena-shared: refusing to index \$HOME" >&2
-  private_stdio
+  exit 1
 fi
 
 mkdir -p "$SHARED_DIR/servers" "$SHARED_DIR/logs"
-exec 9>"$SHARED_DIR/lock"
-flock 9
 
-key=$(printf '%s\0%s' "$context" "$project" | sha256sum | awk '{print $1}')
-record="$SHARED_DIR/servers/$key"
-logfile="$SHARED_DIR/logs/$key.log"
+hash_key() {
+  "$REAL_PYTHON" "$REAPER" --key "$1" "$2"
+}
 
 port_open() {
-  timeout 0.3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" >/dev/null 2>&1
+  "$REAL_PYTHON" "$REAPER" --port-open "$1"
 }
 
-pid_alive() {
-  [[ -n "${1:-}" ]] && kill -0 "$1" >/dev/null 2>&1
+lock_acquire() {
+  LOCK_HOLDER_DIR=$(mktemp -d "${SHARED_DIR}/lockholder.XXXXXX")
+  mkfifo "$LOCK_HOLDER_DIR/fifo"
+  "$REAL_PYTHON" "$REAPER" --hold-lock "$SHARED_DIR/lock" <"$LOCK_HOLDER_DIR/fifo" >"$LOCK_HOLDER_DIR/ready" &
+  LOCK_HOLDER_PID=$!
+  exec 7>"$LOCK_HOLDER_DIR/fifo"
+  local i
+  for i in $(seq 1 40); do
+    if [[ -s "$LOCK_HOLDER_DIR/ready" ]] && grep -qx ok "$LOCK_HOLDER_DIR/ready"; then
+      return 0
+    fi
+    if ! kill -0 "$LOCK_HOLDER_PID" 2>/dev/null; then
+      echo "serena-shared: lock helper exited" >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  echo "serena-shared: timed out waiting for the lock helper" >&2
+  return 1
 }
+
+lock_release() {
+  if [[ -n "${LOCK_HOLDER_PID:-}" ]]; then
+    exec 7>&-
+    wait "$LOCK_HOLDER_PID" || true
+    rm -rf "$LOCK_HOLDER_DIR"
+    LOCK_HOLDER_PID=""
+    LOCK_HOLDER_DIR=""
+  fi
+}
+
+if ! lock_acquire; then
+  lock_release
+  exit 1
+fi
+
+key=$(hash_key "$context" "$project")
+record="$SHARED_DIR/servers/$key"
+logfile="$SHARED_DIR/logs/$key.log"
 
 read_record() {
   port=""
   pid=""
-  if [[ -f "$record" ]]; then
-    # shellcheck disable=SC1090
-    source "$record"
-  fi
+  start=""
+  [[ -f "$record" ]] || return 0
+  local line key_name value
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *=* ]] || continue
+    key_name=${line%%=*}
+    value=${line#*=}
+    case "$key_name" in
+      port) port=$value ;;
+      pid) pid=$value ;;
+      start) start=$value ;;
+    esac
+  done <"$record"
+}
+
+our_server() {
+  [[ "${pid:-}" =~ ^[0-9]+$ ]] || return 1
+  [[ "${port:-}" =~ ^[0-9]+$ ]] || return 1
+  [[ "${start:-}" =~ ^[A-Za-z0-9:._+-]+$ ]] || return 1
+  "$REAL_PYTHON" "$REAPER" --matches "$pid" "$start"
 }
 
 write_record() {
   cat >"$record" <<EOF
 port=$1
 pid=$2
+start=$3
 context=$(printf '%q' "$context")
 project=$(printf '%q' "$project")
 EOF
 }
 
+port_in_records() {
+  local candidate=$1 rec line
+  for rec in "$SHARED_DIR/servers"/*; do
+    [[ -f "$rec" ]] || continue
+    [[ "$rec" == *.activity ]] && continue
+    [[ "$rec" == "$record" ]] && continue
+    while IFS= read -r line; do
+      [[ "$line" == "port=$candidate" ]] && return 0
+    done <"$rec"
+  done
+  return 1
+}
+
 pick_port() {
   local candidate
   for candidate in $(seq "$PORT_FIRST" "$PORT_LAST"); do
+    if port_in_records "$candidate"; then
+      continue
+    fi
     if ! port_open "$candidate"; then
       printf '%s\n' "$candidate"
       return 0
@@ -169,7 +239,7 @@ wait_until_ready() {
     if port_open "$ready_port"; then
       return 0
     fi
-    if ! pid_alive "$server_pid"; then
+    if ! kill -0 "$server_pid" 2>/dev/null; then
       echo "serena-shared: Serena exited before it listened on port $ready_port" >&2
       tail -n 50 "$logfile" >&2 || true
       return 1
@@ -181,11 +251,11 @@ wait_until_ready() {
 }
 
 ensure_reaper() {
-  ( setsid "$REAL_PYTHON" "$REAPER" >>"$SHARED_DIR/reaper.log" 2>&1 </dev/null & )
+  "$REAL_PYTHON" "$REAPER" >>"$SHARED_DIR/reaper.log" 2>&1 </dev/null &
 }
 
-start_server() {
-  local ready_port server_pid
+spawn_server() {
+  local ready_port server_pid start_token nonce
   ready_port=$(pick_port) || {
     echo "serena-shared: no free port in $PORT_FIRST-$PORT_LAST" >&2
     return 1
@@ -193,15 +263,22 @@ start_server() {
   if [[ -f "$logfile" ]]; then
     mv -f "$logfile" "${logfile}.prev"
   fi
-  # Double-fork so Serena is reparented to PID 1 (no zombie under proxy.py),
-  # starts its own process group (pgid == pid for reaper.py killpg), and does
-  # not inherit lock fd 9.
+  nonce=$("$REAL_PYTHON" -c 'import secrets; print(secrets.token_hex(16))')
+  # Export before the spawn interpreter starts so the nonce is in its
+  # initial environment and visible in /proc before and after exec.
+  export SERENA_SHARED_NONCE="$nonce"
+  # Double-fork so Serena is reparented and starts its own session. Fds
+  # above stderr are closed so the lock fifo is not inherited.
   server_pid=$("$REAL_PYTHON" -c '
 import os, sys
-try:
-    os.close(9)
-except OSError:
-    pass
+os.environ["SERENA_SHARED_NONCE"] = sys.argv[3]
+fd = 3
+while fd < 64:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    fd += 1
 pid = os.fork()
 if pid > 0:
     os.waitpid(pid, 0)
@@ -218,9 +295,9 @@ logfd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
 os.dup2(logfd, 1)
 os.dup2(logfd, 2)
 os.close(logfd)
-os.execv(sys.argv[2], sys.argv[2:])
+os.execv(sys.argv[2], [sys.argv[2]] + sys.argv[4:])
 ' "$logfile" \
-    "$REAL_SERENA" start-mcp-server \
+    "$REAL_SERENA" "$nonce" start-mcp-server \
     --transport streamable-http \
     --host 127.0.0.1 \
     --port "$ready_port" \
@@ -228,29 +305,52 @@ os.execv(sys.argv[2], sys.argv[2:])
     --project "$project" \
     --enable-web-dashboard false \
     --open-web-dashboard false)
-  write_record "$ready_port" "$server_pid"
+  start_token=$("$REAL_PYTHON" "$REAPER" --capture "$server_pid" "$nonce" || true)
+  if [[ ! "$server_pid" =~ ^[0-9]+$ || -z "$start_token" ]]; then
+    if [[ "${server_pid:-}" =~ ^[0-9]+$ ]]; then
+      kill -TERM "$server_pid" 2>/dev/null || true
+    fi
+    return 1
+  fi
+  port=$ready_port
+  pid=$server_pid
+  start=$start_token
+  write_record "$port" "$pid" "$start"
   touch "$record.activity"
-  wait_until_ready "$server_pid" "$ready_port"
 }
 
 read_record
-if pid_alive "${pid:-}"; then
-  if ! port_open "${port:-0}"; then
-    wait_until_ready "$pid" "$port"
-  fi
+if our_server; then
+  ready_port=$port
+  ready_pid=$pid
 else
-  start_server
-  read_record
+  if [[ -f "$record" ]]; then
+    rm -f "$record" "$record.activity"
+  fi
+  port=""
+  pid=""
+  start=""
+  if ! spawn_server; then
+    lock_release
+    exit 1
+  fi
+  ready_port=$port
+  ready_pid=$pid
 fi
 
-if ! port_open "${port:-0}"; then
+lock_release
+
+if ! port_open "$ready_port"; then
+  wait_until_ready "$ready_pid" "$ready_port" || exit 1
+fi
+
+if ! port_open "$ready_port"; then
   echo "serena-shared: shared server for $project ($context) is not listening" >&2
   exit 1
 fi
 
-url="http://127.0.0.1:${port}/mcp"
+url="http://127.0.0.1:${ready_port}/mcp"
 touch "$record.activity"
 ensure_reaper
-flock -u 9
-exec 9>&-
+unset SERENA_SHARED_NONCE || true
 exec "$REAL_PYTHON" "$PROXY" "$url" "$record.activity"
