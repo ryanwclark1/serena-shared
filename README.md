@@ -12,12 +12,14 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <a href="https://ryanwclark1.github.io/serena-shared/"><img alt="Docs" src="https://github.com/ryanwclark1/serena-shared/actions/workflows/docs.yml/badge.svg"></a>
   <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP-6366f1.svg" alt="MCP Streamable HTTP">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-0ea5e9.svg" alt="Linux and macOS">
   <img src="https://img.shields.io/badge/deps-zero%20extra-10b981.svg" alt="Zero extra dependencies">
 </p>
 
 <p align="center">
+  <a href="https://ryanwclark1.github.io/serena-shared/">Docs</a> &middot;
   <a href="#why">Why</a> &middot;
   <a href="#how-it-works">How It Works</a> &middot;
   <a href="#installation">Installation</a> &middot;
@@ -172,6 +174,10 @@ tail -f ~/.serena/shared/reaper.log # Idle reaper activity
 - **Restart a shared server:** kill the `pid` listed in `~/.serena/shared/servers/<key>`; the next client will transparently start a fresh one.
 
 ---
+
+## Documentation
+
+The [user guide](https://ryanwclark1.github.io/serena-shared/) covers install, client setup, configuration, and idle shutdown. It is published from `docs/` with MkDocs Material.
 
 ## Development & Testing
 

@@ -1,0 +1,37 @@
+/* Brand colors from assets/icon.svg and the wordmark gradients. */
+[data-md-color-primary="custom"] {
+  --md-primary-fg-color: #4f46e5;
+  --md-primary-fg-color--light: #818cf8;
+  --md-primary-fg-color--dark: #3730a3;
+  --md-primary-bg-color: #ffffff;
+  --md-primary-bg-color--light: #ffffffb3;
+}
+
+[data-md-color-accent="custom"] {
+  --md-accent-fg-color: #0284c7;
+  --md-accent-fg-color--transparent: #0284c71a;
+  --md-accent-bg-color: #ffffff;
+  --md-accent-bg-color--light: #ffffffb3;
+}
+
+[data-md-color-scheme="slate"][data-md-color-primary="custom"] {
+  --md-primary-fg-color: #312e81;
+  --md-typeset-a-color: #a5b4fc;
+}
+
+[data-md-color-scheme="slate"][data-md-color-accent="custom"] {
+  --md-accent-fg-color: #38bdf8;
+  --md-accent-fg-color--transparent: #38bdf81a;
+}
+
+/* Home page hero: swap the wordmark with the color scheme. */
+.serena-hero {
+  display: block;
+  margin: 0.5rem auto 1.5rem;
+  max-width: 28rem;
+}
+
+[data-md-color-scheme="slate"] .serena-hero--light,
+[data-md-color-scheme="default"] .serena-hero--dark {
+  display: none;
+}
